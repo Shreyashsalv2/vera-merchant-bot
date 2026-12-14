@@ -1,0 +1,13 @@
+.env
+__pycache__/
+*.pyc
+dataset/expanded/
+.DS_Store
+submission.jsonl
+# challenge material supplied by magicpin (kept locally, not part of the bot repo)
+challenge-brief.md
+challenge-testing-brief.md
+engagement-design.md
+engagement-research.md
+examples/
+judge_simulator.py
