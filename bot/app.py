@@ -27,6 +27,7 @@ log = logging.getLogger("vera")
 
 START = time.time()
 TICK_BUDGET_S = float(os.getenv("TICK_BUDGET_S", "9"))
+REPLY_GUARD_S = float(os.getenv("REPLY_GUARD_S", "8"))  # judge budget for /v1/reply is 10s
 MAX_ACTIONS = 20
 
 app = FastAPI(title="Vera bot", version=os.getenv("BOT_VERSION", "1.0.0"))
@@ -161,7 +162,7 @@ async def tick(body: TickBody):
 @app.post("/v1/reply")
 async def reply(body: ReplyBody):
     try:
-        return await asyncio.wait_for(replies.handle(body.model_dump()), timeout=20)
+        return await asyncio.wait_for(replies.handle(body.model_dump()), timeout=REPLY_GUARD_S)
     except asyncio.TimeoutError:
         return {"action": "wait", "wait_seconds": 1800, "rationale": "Internal timeout composing reply; backing off rather than sending something unvetted."}
 

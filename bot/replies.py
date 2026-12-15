@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any, Dict, Optional
 
 from .conversations import Conversation, ConversationStore
 from .facts import build_facts, owner_name, salutation, unknown_numbers
 from .llm import llm
+
+REPLY_LLM_BUDGET_S = float(os.getenv("REPLY_LLM_BUDGET_S", "5"))
 from .store import ContextStore
 
 AUTO_REPLY = re.compile(
@@ -217,7 +220,7 @@ class ReplyEngine:
         user = (f"CONVERSATION SO FAR: {json.dumps(conv.turns[-8:], ensure_ascii=False)}\n"
                 f"MERCHANT'S LATEST MESSAGE: {msg}\n"
                 f"FACTS: {json.dumps(facts, ensure_ascii=False, default=str, separators=(',', ':'))[:4500]}")
-        out = await llm.complete_json(system, user, max_tokens=300)
+        out = await llm.complete_json(system, user, max_tokens=300, budget_s=REPLY_LLM_BUDGET_S)
         if not out:
             return None
         action = out.get("action")

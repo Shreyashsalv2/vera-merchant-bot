@@ -6,6 +6,7 @@ Env:
     GROQ_MODELS     comma-separated fallback chain (default gpt-oss-120b, qwen3.8-27b, gpt-oss-20b)
     GROQ_MODEL      single model (legacy)
     LLM_TIMEOUT     per-call seconds (default 8)
+    LLM_BUDGET_S    total seconds across all model/key attempts (default 6)
 """
 from __future__ import annotations
 
@@ -40,7 +41,8 @@ class GroqClient:
         raw = os.getenv("GROQ_MODELS") or os.getenv("GROQ_MODEL") or DEFAULT_MODELS
         self.models = [m.strip() for m in raw.split(",") if m.strip()]
         self.model = self.models[0]
-        self.timeout = float(os.getenv("LLM_TIMEOUT", "8"))
+        self.timeout = float(os.getenv("LLM_TIMEOUT", "8"))          # per HTTP call
+        self.budget_s = float(os.getenv("LLM_BUDGET_S", "6"))        # whole fallback walk
         self._cycle = itertools.cycle(range(len(self.keys))) if self.keys else None
         self._lock = threading.Lock()
         self._cooldown: dict = {}  # (model, key) -> unix time when usable again
@@ -71,18 +73,29 @@ class GroqClient:
             body["reasoning_effort"] = "none"
         return body
 
-    async def complete_json(self, system: str, user: str, max_tokens: int = 450) -> Optional[dict]:
-        """Returns parsed JSON dict, or None on any failure (caller falls back)."""
+    async def complete_json(self, system: str, user: str, max_tokens: int = 450,
+                            budget_s: Optional[float] = None) -> Optional[dict]:
+        """Returns parsed JSON dict, or None on any failure (caller falls back).
+
+        budget_s bounds the WHOLE model/key walk, so a slow Groq can never push a
+        response past the judge's latency budget.
+        """
         if not self.enabled:
             return None
+        deadline = time.monotonic() + (budget_s if budget_s is not None else self.budget_s)
         for model in self.models:
             for _ in range(len(self.keys)):
+                remaining = deadline - time.monotonic()
+                if remaining < 0.5:
+                    log.warning("llm budget exhausted; falling back")
+                    return None
                 key = self._next_key()
                 if self._cooldown.get((model, key), 0) > time.time():
                     continue
                 try:
                     r = await self._client.post(GROQ_URL, json=self._body(model, system, user, max_tokens),
-                                                headers={"Authorization": f"Bearer {key}"})
+                                                headers={"Authorization": f"Bearer {key}"},
+                                                timeout=min(self.timeout, remaining))
                     if r.status_code == 429:
                         wait = _reset_seconds(r.headers)
                         self._cooldown[(model, key)] = time.time() + wait

@@ -7,6 +7,7 @@ Strategy: LLM (Groq) composes from a FACTS-only prompt; output is validated
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -92,7 +93,7 @@ async def _llm_compose(ctx: dict, facts: dict, base: dict) -> Optional[dict]:
         f"REFERENCE DRAFT (facts-safe; improve specificity, voice and compulsion, keep it factual):\n{base['body']}\n\n"
         f"FACTS:\n{json.dumps(facts, ensure_ascii=False, default=str, separators=(',', ':'))[:6000]}"
     )
-    out = await llm.complete_json(SYSTEM, user)
+    out = await llm.complete_json(SYSTEM, user, budget_s=max(1.0, float(os.getenv("TICK_BUDGET_S", "9")) - 1))
     if not out or not isinstance(out.get("body"), str):
         return None
     body = URL_RE.sub("", out["body"]).strip()
