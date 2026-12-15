@@ -74,11 +74,13 @@ HARD RULES
 1. Use ONLY facts in FACTS. Never invent numbers, names, competitors, offers, dates, research or citations. If a fact is missing, write around it.
 2. Every number you write must appear in FACTS (ratios like 0.38 may be written as 38%).
 3. No URLs. No words from voice.vocab_taboo. No internal jargon (no "trigger", "signal", "CTR_below_peer_median", "suppression", snake_case tokens).
-4. One clear call-to-action only. Low friction: a YES/NO, a slot choice, or a single short question.
+4. One clear call-to-action only, and it is the LAST sentence. Low friction: a YES/NO, a slot choice, or a single short question. Prefer effort externalization ("I've drafted X — reply YES and it goes live").
 5. Open with the salutation given (merchant-facing) or the customer's name (customer-facing). Be concise: 2-5 short sentences, max ~600 chars.
 6. Voice: follow category.voice.tone (dentists = peer-clinical colleague; salons = warm practical; restaurants = operator-to-operator; gyms = energetic coach; pharmacies = trustworthy precise). Not salesy.
-7. Language: ALWAYS Latin/Roman script — never Devanagari or other scripts. Default to English. If merchant languages include "hi" (or customer language_pref starts with "hi"), you may add a light Hinglish touch (a phrase or two in Roman script, e.g. "aapke liye slots ready hain"); keep the facts and CTA in clear English.
-8. Lead with the WHY-NOW from the trigger and one specific verifiable anchor (a number, date, source, offer price). Use loss-aversion or curiosity honestly.
+7. Language: ALWAYS Latin/Roman script — never Devanagari or other scripts. If category.voice.code_mix says hindi_english_natural (or some_hindi) and merchant languages include "hi", weave in ONE natural Hinglish phrase (e.g. "ek quick update", "aapke liye ready hai", "bas YES bol dijiye"); keep facts and the CTA clear. Customer-facing with language_pref "hi"/"hi-en mix": write natural Hinglish (Roman script), mostly Hinglish with English facts. Customer "english": English only.
+8. Lead with the WHY-NOW from the trigger. Include at least TWO verifiable anchors (number, date, source, offer price) — one from trigger.payload when it has data. Use loss-aversion or curiosity honestly.
+8b. Social proof: when category.peer_stats has a comparable metric (avg_calls_30d, avg_views_30d, avg_ctr, avg_rating, avg_review_count, retention), include ONE peer comparison labelled as such ("similar salons nearby average 28 calls/month vs your 22").
+8c. Open in the category's own style — see STYLE EXAMPLES — no preamble, no self-introduction.
 9. Planning/intent kinds (active_planning_intent, curious_ask_due follow-ups): the merchant already asked — deliver a CONCRETE draft (name, price, schedule, audience, launch step) built from merchant.recent_conversation, active_offers, customer_aggregate and offer_catalog_suggestions. Reuse any numbers already proposed in recent_conversation. Never answer with generic steps.
 9b. If FACTS has suggested_draft, present THAT package concretely (name, price, minimum/batch, timing, value per order/batch) — its numbers are pre-approved; do not invent other prices.
 9a. Anchor first on facts from trigger.payload, performance_30d (views/calls/ctr), signals and active_offers. Use AT MOST ONE number from deeper context (customer_aggregate, recent_conversation, peer_stats, digest) unless suggested_draft provides it. Provenance: when you use a number that is NOT in performance_30d, active_offers or trigger.payload (e.g. customer_aggregate, recent_conversation, peer_stats, digest), name its source in a few words ("your member stats show…", "as we discussed…", "peers in your category average…", "JIDA Oct 2026 reports…") so the reader can verify it.
@@ -96,6 +98,7 @@ async def _llm_compose(ctx: dict, facts: dict, base: dict) -> Optional[dict]:
         f"AUDIENCE: {'the customer ' + str(facts.get('customer', {}).get('name')) if customer_facing else 'the merchant owner'}\n"
         f"SALUTATION: {facts['merchant']['salutation'] if not customer_facing else facts.get('customer', {}).get('name')}\n"
         f"TRIGGER KIND: {ctx['trigger'].get('kind')}  (placeholder payload: {is_placeholder(ctx['trigger'])})\n"
+        f"STYLE EXAMPLES for this category: {json.dumps((ctx['category'].get('voice') or {}).get('tone_examples', [])[:3], ensure_ascii=False)}\n"
         f"REFERENCE DRAFT (facts-safe; improve specificity, voice and compulsion, keep it factual):\n{base['body']}\n\n"
         f"FACTS:\n{json.dumps(facts, ensure_ascii=False, default=str, separators=(',', ':'))[:6000]}"
     )
@@ -128,6 +131,9 @@ def _finalize(ctx, body, cta, rationale, params, source) -> Dict[str, Any]:
     send_as = "merchant_on_behalf" if customer_facing else "vera"
     kind = t.get("kind") or "generic"
     body = re.sub(r"[ \t]+", " ", URL_RE.sub("", body)).strip()
+    if (source == "template" and not customer_facing and _hinglish_ok(ctx) and cta == "binary_yes_no"
+            and body.endswith("?") and "bol dijiye" not in body):
+        body += " Bas YES bol dijiye."
     return {
         "merchant_id": m.get("merchant_id"),
         "customer_id": ctx["customer"].get("customer_id") if customer_facing else None,
@@ -143,6 +149,29 @@ def _finalize(ctx, body, cta, rationale, params, source) -> Dict[str, Any]:
 
 
 # ============================================================ helpers
+_CAT_NOUN = {"dentists": "dental clinics", "salons": "salons", "restaurants": "restaurants", "gyms": "gyms", "pharmacies": "pharmacies"}
+
+
+def peer_line(ctx, metric: str = "calls") -> str:
+    """Social proof from category.peer_stats, e.g. 'similar salons nearby average 28 calls/month vs your 22'."""
+    perf, peer = ctx["merchant"].get("performance") or {}, ctx["category"].get("peer_stats") or {}
+    noun = _CAT_NOUN.get(ctx["category"].get("slug"), "businesses")
+    if metric == "calls" and perf.get("calls") is not None and peer.get("avg_calls_30d"):
+        return f"similar {noun} nearby average {peer['avg_calls_30d']} calls/month vs your {perf['calls']}"
+    if metric == "views" and perf.get("views") and peer.get("avg_views_30d"):
+        return f"similar {noun} nearby average {peer['avg_views_30d']:,} views/month vs your {perf['views']:,}"
+    if metric == "ctr" and perf.get("ctr") and peer.get("avg_ctr"):
+        return f"your profile converts {pct(perf['ctr'])} of views vs {pct(peer['avg_ctr'])} for similar {noun}"
+    return ""
+
+
+def _hinglish_ok(ctx) -> bool:
+    code_mix = str((ctx["category"].get("voice") or {}).get("code_mix", ""))
+    langs = ctx["merchant"].get("identity", {}).get("languages") or []
+    return "hi" in langs and "hindi" in code_mix
+
+
+
 def _P(ctx) -> dict:
     if is_placeholder(ctx["trigger"]):
         return {}
@@ -307,7 +336,11 @@ def _m_renewal(ctx):
     plan = p.get("plan", sub.get("plan", "plan"))
     body = f"{_sal(ctx)}, your magicpin {plan} plan renews in {days} days."
     if perf.get("views"):
-        body += f" Last 30 days it brought you {perf['views']:,} profile views and {perf.get('calls', 0)} calls."
+        body += f" Last 30 days it brought you {perf['views']:,} profile views and {perf.get('calls', 0)} calls"
+        peer = _peer(ctx)
+        ahead = peer.get("avg_calls_30d") and (perf.get("calls") or 0) >= peer["avg_calls_30d"]
+        pl = peer_line(ctx, "calls") if ahead else ""  # only as proof of value, never to discourage renewal
+        body += f" ({pl})." if pl else "."
     if p.get("renewal_amount"):
         body += f" Renewal is {inr(p['renewal_amount'])}."
     body += " Want me to renew now so your listing doesn't go dark?"
@@ -338,6 +371,9 @@ def _m_dormant(ctx):
         if perf.get("calls") is not None:
             body += f" but only {perf['calls']} calls"
         body += "."
+        pl = peer_line(ctx, "ctr")
+        if pl:
+            body += f" For context, {pl}."
     body += " Want me to share the one change that would convert more of those views?"
     return body, "binary_yes_no", "Dormant merchant; re-open with their own numbers and a curiosity hook.", [_sal(ctx)]
 
@@ -500,7 +536,17 @@ def _m_planning(ctx):
 
 
 def _m_curious(ctx):
-    body = f"{_sal(ctx)}, quick one — which service are customers asking for most this week? Reply with just the name and I'll turn it into a Google post + offer for you."
+    perf = _perf(ctx)
+    body = f"{_sal(ctx)}, quick one"
+    if perf.get("views"):
+        body += f" — {perf['views']:,} people viewed your profile in the last 30 days"
+        dv = (perf.get("delta_7d") or {}).get("views_pct")
+        if isinstance(dv, (int, float)) and dv > 0:
+            body += f" (up {pct(dv)} this week)"
+        body += ", so let's give them a reason to call."
+    else:
+        body += "."
+    body += " Which service are customers asking for most this week? Reply with just the name and I'll turn it into a Google post + offer for you."
     return body, "open_ended", "Low-effort curiosity ask that yields fresh merchant data and a ready next action.", [_sal(ctx)]
 
 
@@ -660,7 +706,10 @@ def _c_recall(ctx):
 def _c_appointment(ctx):
     p = _P(ctx)
     when = p.get("slot_label") or nice_date(p.get("appointment_iso")) or "tomorrow"
-    body = f"Hi {_cname(ctx)}, reminder from {_from(ctx)}: your appointment is {when}. Reply YES to confirm or 2 to reschedule."
+    if customer_hinglish(ctx["customer"]):
+        body = f"Hi {_cname(ctx)}, {_from(ctx)} se reminder: aapka appointment {when} hai. Confirm karne ke liye YES reply karein (ya batayein kaunsa time better rahega)."
+    else:
+        body = f"Hi {_cname(ctx)}, reminder from {_from(ctx)}: your appointment is {when}. Reply YES to confirm (or tell us a time that suits you better)."
     return body, "binary_yes_no", "Appointment-tomorrow reminder; reduces no-shows with one-tap confirm.", [_cname(ctx), _from(ctx), when]
 
 
@@ -702,7 +751,10 @@ def _c_lapsed(ctx):
     if offer:
         body += f" Restart with {offer}."
     slot = humanize(prefs.get("preferred_slots", ""))
-    body += f" Shall we hold a {slot} slot for you this week? Reply YES." if slot else " Shall we hold a slot for you this week? Reply YES."
+    if customer_hinglish(c):
+        body += f" Is hafte aapke liye {slot} slot hold kar dein? YES reply karein." if slot else " Is hafte aapke liye ek slot hold kar dein? YES reply karein."
+    else:
+        body += f" Shall we hold a {slot} slot for you this week? Reply YES." if slot else " Shall we hold a slot for you this week? Reply YES."
     return body, "binary_yes_no", ("Lapsed-customer win-back from the merchant's number: cites their own visit history and goal "
                                    "(loss aversion), restart offer, and their preferred slot to cut friction."), [_cname(ctx), _from(ctx)]
 
@@ -710,10 +762,11 @@ def _c_lapsed(ctx):
 def _c_trial(ctx):
     p = _P(ctx)
     opts = [o.get("label") for o in p.get("next_session_options") or [] if o.get("label")]
+    hing = customer_hinglish(ctx["customer"])
     body = f"Hi {_cname(ctx)}, thanks for trying a session at {_from(ctx)}"
     body += f" on {nice_date(p['trial_date'])}!" if p.get("trial_date") else "!"
     if opts:
-        body += f" Next session: {opts[0]}. Reply YES to book it."
+        body += (f" Agla session: {opts[0]}. Book karne ke liye YES reply karein." if hing else f" Next session: {opts[0]}. Reply YES to book it.")
     else:
         body += " Reply YES and we'll book your next session."
     return body, "binary_yes_no", "Trial follow-up while intent is fresh; one concrete next slot.", [_cname(ctx), _from(ctx)] + opts[:1]
