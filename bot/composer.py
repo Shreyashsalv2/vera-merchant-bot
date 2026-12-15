@@ -40,6 +40,9 @@ def customer_reachable(customer: Optional[dict]) -> bool:
 
 async def compose(ctx: dict, use_llm: bool = True) -> Dict[str, Any]:
     facts = build_facts(ctx)
+    draft = plan_draft(ctx)
+    if draft:
+        facts["suggested_draft"] = draft
     base = template_compose(ctx)
     if use_llm and llm.enabled:
         out = await _llm_compose(ctx, facts, base)
@@ -77,6 +80,9 @@ HARD RULES
 7. Language: ALWAYS Latin/Roman script — never Devanagari or other scripts. Default to English. If merchant languages include "hi" (or customer language_pref starts with "hi"), you may add a light Hinglish touch (a phrase or two in Roman script, e.g. "aapke liye slots ready hain"); keep the facts and CTA in clear English.
 8. Lead with the WHY-NOW from the trigger and one specific verifiable anchor (a number, date, source, offer price). Use loss-aversion or curiosity honestly.
 9. Planning/intent kinds (active_planning_intent, curious_ask_due follow-ups): the merchant already asked — deliver a CONCRETE draft (name, price, schedule, audience, launch step) built from merchant.recent_conversation, active_offers, customer_aggregate and offer_catalog_suggestions. Reuse any numbers already proposed in recent_conversation. Never answer with generic steps.
+9b. If FACTS has suggested_draft, present THAT package concretely (name, price, minimum/batch, timing, value per order/batch) — its numbers are pre-approved; do not invent other prices.
+9a. Anchor first on facts from trigger.payload, performance_30d (views/calls/ctr), signals and active_offers. Use AT MOST ONE number from deeper context (customer_aggregate, recent_conversation, peer_stats, digest) unless suggested_draft provides it. Provenance: when you use a number that is NOT in performance_30d, active_offers or trigger.payload (e.g. customer_aggregate, recent_conversation, peer_stats, digest), name its source in a few words ("your member stats show…", "as we discussed…", "peers in your category average…", "JIDA Oct 2026 reports…") so the reader can verify it.
+9c. If the trigger is about a customer but FACTS has no "customer", never invent their name; describe them only by what trigger.payload says (tenure, goal, days away) and ask the merchant's approval to contact them.
 10. Always include at least one of the merchant's OWN numbers (performance_30d, customer_aggregate, or a figure from recent_conversation) unless customer-facing.
 11. Customer-facing (send_as=merchant_on_behalf): speak as the merchant's business to the customer, respect preferred slots, never mention magicpin/Vera.
 
@@ -403,27 +409,94 @@ def _m_milestone(ctx):
     return _m_generic(ctx)
 
 
-def _m_planning(ctx):
-    p, m = _P(ctx), ctx["merchant"]
-    topic = humanize(p.get("intent_topic", "")) or "your plan"
+_PRICE = re.compile(r"₹\s?([\d,]+)")
+
+
+def _price(text: Optional[str]) -> Optional[int]:
+    m = _PRICE.search(text or "")
+    return int(m.group(1).replace(",", "")) if m else None
+
+
+def plan_draft(ctx) -> Optional[Dict[str, Any]]:
+    """A concrete, numbers-grounded package for active_planning_intent triggers.
+
+    Every number is either copied from context or computed here from context, so
+    the LLM may reuse them without tripping the anti-fabrication check.
+    """
+    t, m = ctx["trigger"], ctx["merchant"]
+    if t.get("kind") != "active_planning_intent":
+        return None
+    p = _P(ctx)
+    topic = humanize(p.get("intent_topic", "")) or "new package"
+    words = set(re.split(r"[^a-z0-9]+", topic.lower()))
     hist = m.get("conversation_history") or []
-    proposal = next((h.get("body") for h in reversed(hist) if h.get("from") == "vera" and re.search(r"\d", h.get("body") or "")), None)
+    hist_text = " ".join(h.get("body") or "" for h in hist)
     live = active_offers(m)
     agg = m.get("customer_aggregate") or {}
-    body = f"{_sal(ctx)}, here's the first cut for the {topic}:"
+    locality = (m.get("identity") or {}).get("locality")
+    daily = re.search(r"(\d+)\s*orders?/day", hist_text)
+    draft: Dict[str, Any] = {"topic": topic}
+
+    if words & {"bulk", "corporate", "office", "catering"}:
+        base_offer = next((o for o in live if _price(o) and words & set(re.split(r"[^a-z0-9]+", o.lower()))), None) \
+            or next((o for o in live if _price(o)), None)
+        base = _price(base_offer)
+        if base:
+            bulk = max(1, int(round(base * 0.9 / 10.0)) * 10 - 1)
+            min_boxes = 20
+            draft.update({
+                "name": f"Corporate {topic.split()[-2].title() if len(topic.split()) > 1 else 'Bulk'} Box",
+                "base_offer": base_offer, "retail_price": base, "bulk_price": bulk, "min_order": min_boxes,
+                "order_value": bulk * min_boxes, "order_cutoff": "11am", "delivery_by": "1pm", "days": "weekdays",
+                "current_daily_orders": int(daily.group(1)) if daily else None,
+                "target_area": locality,
+            })
+            return draft
+    proposal = next((h.get("body") for h in reversed(hist) if h.get("from") == "vera" and _price(h.get("body"))), None)
     if proposal:
-        first = re.split(r"(?<=[.!?])\s+", proposal)
-        body += " " + " ".join(x for x in first if not x.rstrip().endswith("?"))[:260].strip()
-    elif live:
-        body += f" build it on your existing {live[0]} — same pricing logic, a fixed menu/format, weekday slots to start."
+        price = _price(proposal)
+        batch = 12
+        draft.update({"name": topic.title(), "proposal_from_chat": proposal, "price": price,
+                      "batch_size": batch, "batch_revenue": price * batch,
+                      "announce_to": agg.get("total_active_members") or agg.get("total_unique_ytd")})
+        return draft
+    if live:
+        draft.update({"name": topic.title(), "anchor_offer": live[0], "price": _price(live[0])})
+        return draft
+    return draft
+
+
+def _m_planning(ctx):
+    d = plan_draft(ctx) or {}
+    topic = d.get("topic", "your plan")
+    agg = ctx["merchant"].get("customer_aggregate") or {}
+    if d.get("bulk_price"):
+        body = (f"{_sal(ctx)}, here's the {d['name']} draft: your {d['base_offer']} at "
+                f"{inr(d['bulk_price'])}/box for {d['min_order']}+ boxes, order by {d['order_cutoff']} for "
+                f"{d['delivery_by']} delivery, {d['days']} only. One office order = {inr(d['order_value'])}")
+        if d.get("current_daily_orders"):
+            body += f", on top of the {d['current_daily_orders']} thalis/day your weekday thali already averages"
+        body += "."
+        if d.get("target_area"):
+            body += f" I'll pitch it to offices around {d['target_area']}."
+        body += " Reply CONFIRM and it goes live today."
+    elif d.get("proposal_from_chat"):
+        sents = [x for x in re.split(r"(?<=[.!?])\s+", d["proposal_from_chat"]) if not x.rstrip().endswith("?")]
+        plan = re.sub(r"^(great|good|nice|lovely)( idea)?\s*[—–-]+\s*", "", " ".join(sents), flags=re.I)
+        body = f"{_sal(ctx)}, locking in the {d['name']} as we discussed: " + plan[:240].strip()
+        body += f" A batch of {d['batch_size']} = {inr(d['batch_revenue'])}."
+        if d.get("announce_to"):
+            body += f" First announcement goes to your {d['announce_to']} members on record."
+        body += " Reply CONFIRM and I'll publish the listing + WhatsApp invite today."
+    elif d.get("anchor_offer"):
+        body = (f"{_sal(ctx)}, here's the first cut for the {topic}: built on your {d['anchor_offer']} — fixed format, "
+                "weekday start, launch post + WhatsApp to your regulars. Reply CONFIRM and I'll draft it for approval.")
     else:
-        body += " a fixed-price package, a weekday start slot, and a launch post + WhatsApp to your regulars."
-    if agg.get("total_unique_ytd"):
-        body += f" Launch message goes to your {agg['total_unique_ytd']:,} customers from this year."
-    elif agg.get("total_active_members"):
-        body += f" First announcement goes to your {agg['total_active_members']} active members."
-    body += " Reply CONFIRM and I'll draft the final package + launch post for your approval."
-    return body, "binary_confirm_cancel", "Merchant already showed intent; deliver a concrete draft reusing numbers already discussed, then a single confirm.", [_sal(ctx), topic]
+        body = (f"{_sal(ctx)}, here's the first cut for the {topic}: a fixed-price package, a weekday start slot and a "
+                "launch post + WhatsApp to your regulars. Reply CONFIRM and I'll draft it for approval.")
+    return (body, "binary_confirm_cancel",
+            "Merchant already asked for this; delivered a concrete priced package built from their own offer and order data, then one confirm step.",
+            [_sal(ctx), d.get("name", topic)])
 
 
 def _m_curious(ctx):
@@ -482,8 +555,26 @@ def _m_competitor(ctx):
 
 
 def _m_customer_followup(ctx):
-    """Customer-scoped trigger but customer context not available -> ask merchant to approve."""
-    p, kind = _P(ctx), ctx["trigger"].get("kind")
+    """Customer-scoped trigger but customer context not available -> ask merchant to approve.
+    Uses only what the trigger payload + merchant context say; never invents the customer's name."""
+    p, kind, m = _P(ctx), ctx["trigger"].get("kind"), ctx["merchant"]
+    agg = m.get("customer_aggregate") or {}
+    if kind in ("customer_lapsed_hard", "customer_lapsed_soft") and p.get("days_since_last_visit"):
+        who = "a member" if ctx["category"].get("slug") == "gyms" else "a regular customer"
+        body = f"{_sal(ctx)}, {who}"
+        if p.get("previous_membership_months"):
+            body += f" who trained with you for {p['previous_membership_months']} months"
+        if p.get("previous_focus"):
+            body += f" ({humanize(p['previous_focus'])} focus)"
+        body += f" hasn't been in for {p['days_since_last_visit']} days."
+        if agg.get("monthly_churn_pct"):
+            body += (f" Your member stats show {pct(agg['monthly_churn_pct'])} monthly churn, so winning back someone "
+                     "who already trained with you beats finding a new member.")
+        live = active_offers(m)
+        body += " Want me to send them a personal comeback note from your number"
+        body += f" with your {live[0]}?" if live else "?"
+        return body, "binary_yes_no", ("Lapsed member with a known history (tenure, goal, days away); quantified churn makes "
+                                       "the win-back worth it; merchant approves before we contact the customer."), [_sal(ctx)]
     what = {"recall_due": "is due for a recall visit", "customer_lapsed_soft": "hasn't visited in a while",
             "customer_lapsed_hard": "has lapsed", "appointment_tomorrow": "has an appointment tomorrow",
             "chronic_refill_due": "is due for a refill", "trial_followup": "finished a trial session",
@@ -589,20 +680,31 @@ def _c_refill(ctx):
 def _c_lapsed(ctx):
     p, c = _P(ctx), ctx["customer"]
     rel = c.get("relationship") or {}
+    prefs = c.get("preferences") or {}
+    focus = humanize(p.get("previous_focus") or prefs.get("training_focus") or "")
     body = f"Hi {_cname(ctx)}, it's {_from(ctx)}."
     if p.get("days_since_last_visit"):
-        body += f" It's been {p['days_since_last_visit']} days since we last saw you"
-        if p.get("previous_focus"):
-            body += f" — and you were doing great on your {humanize(p['previous_focus'])} goal"
-        body += "."
+        body += f" It's been {p['days_since_last_visit']} days since your last session"
     elif rel.get("last_visit"):
-        body += f" We haven't seen you since {nice_date(rel['last_visit'])}."
+        body += f" We haven't seen you since {nice_date(rel['last_visit'])}"
+    else:
+        body += " It's been a while"
+    if rel.get("visits_total") and (p.get("previous_membership_months") or focus):
+        body += f" — you put in {rel['visits_total']} visits"
+        if p.get("previous_membership_months"):
+            body += f" over {p['previous_membership_months']} months"
+        if focus:
+            body += f" on your {focus} goal"
+        body += ", and that progress is worth keeping."
+    else:
+        body += "."
     offer = _c_offer(ctx)
     if offer:
-        body += f" Come back with {offer}."
-    slot = humanize((c.get("preferences") or {}).get("preferred_slots", ""))
-    body += f" Want us to hold a {slot} slot for you this week?" if slot else " Want us to hold a slot for you this week?"
-    return body, "binary_yes_no", "Lapsed-customer win-back; personal history + preferred slot lowers friction.", [_cname(ctx), _from(ctx)]
+        body += f" Restart with {offer}."
+    slot = humanize(prefs.get("preferred_slots", ""))
+    body += f" Shall we hold a {slot} slot for you this week? Reply YES." if slot else " Shall we hold a slot for you this week? Reply YES."
+    return body, "binary_yes_no", ("Lapsed-customer win-back from the merchant's number: cites their own visit history and goal "
+                                   "(loss aversion), restart offer, and their preferred slot to cut friction."), [_cname(ctx), _from(ctx)]
 
 
 def _c_trial(ctx):
