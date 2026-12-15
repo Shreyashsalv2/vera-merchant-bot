@@ -65,12 +65,12 @@ class ReplyBody(BaseModel):
 
 
 # ------------------------------------------------------------------ endpoints
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {"service": "vera-bot", "endpoints": ["/v1/context", "/v1/tick", "/v1/reply", "/v1/healthz", "/v1/metadata"]}
 
 
-@app.get("/v1/healthz")
+@app.api_route("/v1/healthz", methods=["GET", "HEAD"])  # HEAD: uptime monitors
 async def healthz():
     return {"status": "ok", "uptime_seconds": int(time.time() - START), "contexts_loaded": store.counts()}
 
